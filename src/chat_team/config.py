@@ -129,14 +129,79 @@ class LLMVisionConfig:
 
 @dataclass
 class LoggingConfig:
+    # chat_team.log rotation (RotatingFileHandler in configure_logging).
     max_bytes: int = 10 * 1024 * 1024
     backup_count: int = 5
+    # chat_team.out rotation (the daemon's stdout/stderr, dup2'd to a raw FD
+    # so a Python handler can't intercept it). Rotated in-process by an
+    # asyncio copytruncate reaper (OutFileRotator) — it reads the file, shifts
+    # .N → .N+1, writes the current contents into .1, then os.truncate(0)s
+    # the live file. The open O_APPEND FD stays valid; subsequent writes
+    # resume at byte 0. requires_restart because the reaper is started once
+    # at daemon startup with the then-current thresholds.
+    out_max_bytes: int = 10 * 1024 * 1024
+    out_backup_count: int = 5
+    # How often the reaper wakes to stat() the out file. 5 minutes is a
+    # reasonable idle-friendly default; bumping it doesn't change the cap,
+    # only the worst-case overshoot before a rotation triggers.
+    out_check_interval_seconds: float = 300.0
 
 
 @dataclass
 class McpConfig:
     servers: list[McpServerConfig] = field(default_factory=list)
+    # Per-call timeout (seconds) applied to every MCP tool invocation via
+    # McpProxyTool.run. 0 disables the timeout (legacy behaviour). Hot-reload
+    # reports this as requires_restart because the whole ``mcp`` top-level
+    # block is structural; restart to change it.
+    tool_timeout_seconds: float = 60.0
+    # Per-call result size cap, in bytes. Tool output larger than this is
+    # truncated to the cap and a ``[truncated: ...]`` notice is appended so
+    # the LLM knows data was elided (it can re-query with a smaller scope,
+    # e.g. smartsheet_get_records with filter_spec + a small ``limit``).
+    # 0 disables truncation (NOT recommended — an MCP server can return
+    # megabytes in one shot, e.g. a 1000-row smartsheet dump, which then
+    # lives in agent.history forever and inflates every subsequent LLM
+    # request). Default matches ``tools.shell_output_max_bytes``.
+    tool_result_max_bytes: int = 8192
 
+
+
+@dataclass
+class AdminConfig:
+    """Backend management web UI (``chat-team-admin``).
+
+    A standalone process serving an HTTPS admin panel: view chat_team
+    service status, restart/reload it, inspect server disk usage + the
+    chat_team home footprint, tail logs. Auth is account+password with a
+    login page; sessions live in-memory inside the admin process. The admin
+    process never touches the bot process directly — it shells out to
+    ``systemctl`` for restart/reload and reads the filesystem for the rest.
+
+    See ``chat_team.admin`` for the standalone entry point.
+    """
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = 8443
+    # Empty → default to ~/.chat_team/admin/{cert,key}.pem (run
+    # ``chat-team-admin init-certs`` once to generate the self-signed pair).
+    tls_cert: str = ""
+    tls_key: str = ""
+    # Session idle timeout (seconds). Default 8h = a workday.
+    session_idle_seconds: float = 28800.0
+    # Per-IP failed-login budget in a sliding 5-minute window. 5 attempts;
+    # the 6th inside the window returns 429.
+    login_rate_limit_per_5min: int = 5
+    # Empty → ~/.chat_team/logs/admin.log
+    audit_log_path: str = ""
+    # Rotation for admin.log. The AuditLogger wraps a
+    # logging.handlers.RotatingFileHandler; both knobs are requires_restart
+    # (the handler is constructed once at admin-process startup with the
+    # then-current path + thresholds). Default 5 MB × 5 backups ~= 25 MB
+    # ceiling — admin events are infrequent (one line per login/restart/
+    # reload), so this is generous.
+    audit_log_max_bytes: int = 5 * 1024 * 1024
+    audit_log_backup_count: int = 5
 
 @dataclass
 class PrivateChatConfig:
@@ -214,6 +279,7 @@ class Settings:
     cleanup: CleanupConfig = field(default_factory=CleanupConfig)
     mcp: McpConfig = field(default_factory=McpConfig)
     private_chat: PrivateChatConfig = field(default_factory=PrivateChatConfig)
+    admin: AdminConfig = field(default_factory=AdminConfig)
     team_profile: str = ""
 
 
@@ -346,7 +412,35 @@ def _build_mcp(raw: dict[str, Any]) -> McpConfig:
             mcp_servers.append(cfg)
         except ValueError:
             _log.warning("skipping invalid mcp server %r", srv_name, exc_info=True)
-    return McpConfig(servers=mcp_servers)
+    tool_timeout_raw = raw.get("mcp", {}).get("tool_timeout_seconds", 60.0)
+    try:
+        tool_timeout = float(tool_timeout_raw)
+    except (TypeError, ValueError):
+        _log.warning(
+            "mcp.tool_timeout_seconds must be a number, got %r; falling back to 60.0",
+            tool_timeout_raw,
+        )
+        tool_timeout = 60.0
+    # Per-call result size cap (bytes). 0 disables truncation. Invalid /
+    # negative values fall back to the McpConfig default (8192) rather than
+    # silently accepting nonsense that would disable the cap.
+    result_max_raw = raw.get("mcp", {}).get("tool_result_max_bytes", 8192)
+    try:
+        result_max = int(result_max_raw)
+        if result_max < 0:
+            raise ValueError("must be >= 0")
+    except (TypeError, ValueError):
+        _log.warning(
+            "mcp.tool_result_max_bytes must be a non-negative integer, got %r; "
+            "falling back to 8192",
+            result_max_raw,
+        )
+        result_max = 8192
+    return McpConfig(
+        servers=mcp_servers,
+        tool_timeout_seconds=tool_timeout,
+        tool_result_max_bytes=result_max,
+    )
 
 
 def _build_private_chat(raw: dict[str, Any]) -> PrivateChatConfig:
@@ -413,6 +507,8 @@ def _build_settings_from_raw(raw: dict[str, Any], paths: Paths) -> Settings:
         _coerce(settings.cleanup, raw["cleanup"])
     settings.private_chat = _build_private_chat(raw)
     settings.mcp = _build_mcp(raw)
+    if isinstance(raw.get("admin"), dict):
+        _coerce(settings.admin, raw["admin"])
 
     # Backward compat: no bots in YAML → synthesize from WECOM_* env vars.
     if not settings.bots:
@@ -529,6 +625,14 @@ def reload_settings(settings: Settings) -> ReloadReport:
     if settings.private_chat != fresh.private_chat:
         settings.private_chat = fresh.private_chat
         report.applied.append("private_chat")
+
+    # admin panel — host/port/tls_cert/tls_key/enabled are baked into the
+    # live aiohttp.web listener at admin-process startup; report them as
+    # restart-only so the maintainer knows to restart chat-team-admin.
+    _apply_safe_nested(settings.admin, fresh.admin, "admin",
+                       restart_keys=frozenset({"enabled", "host", "port", "tls_cert", "tls_key",
+                       "audit_log_path", "audit_log_max_bytes", "audit_log_backup_count"}),
+                       report=report)
 
     # llm: chat sub-config is fully safe (read per turn).
     _apply_safe_nested(settings.llm.chat, fresh.llm.chat, "llm.chat",

@@ -8,6 +8,7 @@ Uses mocks — no real MCP servers needed.
 from __future__ import annotations
 
 import asyncio
+import types
 import os
 import shutil
 import sys
@@ -78,13 +79,21 @@ class FakeCallToolResult:
 
 
 class FakeMcpSession:
-    def __init__(self, result: FakeCallToolResult | None = None, error: Exception | None = None):
+    def __init__(
+        self,
+        result: FakeCallToolResult | None = None,
+        error: Exception | None = None,
+        delay: float = 0.0,
+    ):
         self._result = result or FakeCallToolResult(content=[FakeTextContent(text="sunny, 25C")])
         self._error = error
+        self._delay = delay
         self.calls: list[tuple[str, dict | None]] = []
 
     async def call_tool(self, name: str, arguments: dict | None = None, **kwargs) -> FakeCallToolResult:
         self.calls.append((name, arguments))
+        if self._delay > 0:
+            await asyncio.sleep(self._delay)
         if self._error:
             raise self._error
         return self._result
@@ -258,6 +267,43 @@ async def test_proxy_tool_run():
     print("  proxy tool run: OK")
 
 
+async def test_proxy_tool_resolves_workspace_image_aliases():
+    """Workspace-style image paths are resolved before an MCP call."""
+    workspace = Path("/tmp/chat_team_mcp_smoke/workspace")
+    image = workspace / "inbox" / "photo.jpg"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"fake jpeg")
+
+    session = FakeMcpSession()
+    proxy = McpProxyTool(
+        "agnes",
+        FakeMcpTool(name="agnes_image_recognition"),
+        session,
+    )
+    ctx = ToolContext(
+        cwd=workspace,
+        session=None,
+        settings=None,
+    )  # type: ignore[arg-type]
+
+    for supplied_path in [
+        "/workspace/inbox/photo.jpg",
+        "/mnt/data/inbox/photo.jpg",
+        "./inbox/photo.jpg",
+        "inbox/photo.jpg",
+    ]:
+        await proxy.run(ctx, image=supplied_path, prompt="describe")
+
+    expected = str(image.resolve())
+    assert session.calls == [
+        (
+            "agnes_image_recognition",
+            {"image": expected, "prompt": "describe"},
+        )
+    ] * 4
+    print("  proxy tool workspace image aliases: OK")
+
+
 async def test_proxy_tool_error_wrapping():
     """MCP call_tool exception → ToolError."""
     session = FakeMcpSession(error=ConnectionError("server down"))
@@ -297,6 +343,260 @@ async def test_proxy_tool_image_content():
     result = await proxy.run(ctx, city="x")
     assert "[image: image/png]" in result
     print("  proxy tool image content: OK")
+
+
+class _FakeMcpSettings:
+    """Minimal stand-in for Settings.mcp so proxy_tool can read the timeout
+    and result-size cap without spinning up the full load_settings() machinery."""
+
+    def __init__(
+        self,
+        tool_timeout_seconds: float,
+        tool_result_max_bytes: int = 8192,
+    ):
+        self.mcp = types.SimpleNamespace(
+            tool_timeout_seconds=tool_timeout_seconds,
+            tool_result_max_bytes=tool_result_max_bytes,
+        )
+
+
+class _FakeSettings:
+    def __init__(
+        self,
+        tool_timeout_seconds: float,
+        tool_result_max_bytes: int = 8192,
+    ):
+        self.mcp = types.SimpleNamespace(
+            tool_timeout_seconds=tool_timeout_seconds,
+            tool_result_max_bytes=tool_result_max_bytes,
+        )
+
+
+async def test_proxy_tool_timeout_triggers_toolerror():
+    """A slow MCP call exceeding the timeout raises ToolError, not hang."""
+    session = FakeMcpSession(delay=5.0)
+    proxy = McpProxyTool("weather", FakeMcpTool(), session)
+    # 0.2s timeout — well under the 5s the fake call will sleep.
+    ctx = ToolContext(
+        cwd=Path("/tmp"), session=None,
+        settings=_FakeSettings(tool_timeout_seconds=0.2),  # type: ignore[arg-type]
+    )
+    try:
+        await proxy.run(ctx, city="Beijing")
+        assert False, "should have raised ToolError on timeout"
+    except ToolError as e:
+        assert "timed out" in str(e).lower()
+        assert "0.2s" in str(e)
+    print("  proxy tool timeout → ToolError: OK")
+
+
+async def test_proxy_tool_timeout_zero_disables():
+    """tool_timeout_seconds=0 means no timeout — slow call completes."""
+    session = FakeMcpSession(delay=0.1)
+    proxy = McpProxyTool("weather", FakeMcpTool(), session)
+    ctx = ToolContext(
+        cwd=Path("/tmp"), session=None,
+        settings=_FakeSettings(tool_timeout_seconds=0),  # type: ignore[arg-type]
+    )
+    result = await proxy.run(ctx, city="Beijing")
+    assert result == "sunny, 25C"
+    print("  proxy tool timeout=0 (disabled): OK")
+
+
+async def test_proxy_tool_timeout_settings_none_uses_default():
+    """When ctx.settings is None (test contexts), the default timeout applies
+    but a fast call still succeeds — verifying the fallback path doesn't
+    break normal calls."""
+    session = FakeMcpSession()
+    proxy = McpProxyTool("weather", FakeMcpTool(), session)
+    ctx = ToolContext(cwd=Path("/tmp"), session=None, settings=None)  # type: ignore[arg-type]
+    result = await proxy.run(ctx, city="Beijing")
+    assert result == "sunny, 25C"
+    print("  proxy tool settings=None fallback: OK")
+
+
+async def test_proxy_tool_result_truncated_when_over_cap():
+    """A result larger than ``mcp.tool_result_max_bytes`` is byte-truncated
+    and a ``[truncated: ...]`` notice carrying original/kept/dropped byte
+    counts is appended. Reproduces the smartsheet_get_records(1000 rows)
+    blow-up that inflated a 462k-token LLM request in production."""
+    big_payload = "X" * 100_000                       # 100 KB ASCII
+    session = FakeMcpSession(FakeCallToolResult(
+        content=[FakeTextContent(text=big_payload)],
+    ))
+    proxy = McpProxyTool("weather", FakeMcpTool(), session)
+    ctx = ToolContext(
+        cwd=Path("/tmp"), session=None,
+        settings=_FakeSettings(tool_timeout_seconds=60, tool_result_max_bytes=8192),
+        # type: ignore[arg-type]
+    )
+    result = await proxy.run(ctx, city="Beijing")
+
+    # Body capped at 8192 bytes; notice appended with the byte accounting.
+    assert result.endswith(
+        "[truncated: original 100000 bytes, kept 8192 bytes, dropped 91808 bytes]"
+    ), f"notice missing/wrong: ...{result[-120:]}"
+    body = result.removesuffix(
+        "\n[truncated: original 100000 bytes, kept 8192 bytes, dropped 91808 bytes]"
+    )
+    assert len(body.encode("utf-8")) == 8192, (
+        f"body should be exactly 8192 bytes, got {len(body.encode('utf-8'))}"
+    )
+    print("  proxy tool result truncated + notice appended: OK")
+
+
+async def test_proxy_tool_result_truncation_disabled_when_zero():
+    """``tool_result_max_bytes=0`` disables truncation — the full payload
+    passes through untouched (legacy behaviour; not recommended)."""
+    big_payload = "Y" * 5_000
+    session = FakeMcpSession(FakeCallToolResult(
+        content=[FakeTextContent(text=big_payload)],
+    ))
+    proxy = McpProxyTool("weather", FakeMcpTool(), session)
+    ctx = ToolContext(
+        cwd=Path("/tmp"), session=None,
+        settings=_FakeSettings(tool_timeout_seconds=60, tool_result_max_bytes=0),
+        # type: ignore[arg-type]
+    )
+    result = await proxy.run(ctx, city="Beijing")
+    assert result == big_payload, "max_bytes=0 must not truncate"
+    assert "[truncated:" not in result
+    print("  proxy tool result max_bytes=0 (disabled): OK")
+
+
+async def test_proxy_tool_result_truncation_settings_none_uses_default():
+    """When ctx.settings is None, the default cap (8192) still applies —
+    a 100 KB payload is truncated even without settings wired up."""
+    big_payload = "Z" * 100_000
+    session = FakeMcpSession(FakeCallToolResult(
+        content=[FakeTextContent(text=big_payload)],
+    ))
+    proxy = McpProxyTool("weather", FakeMcpTool(), session)
+    ctx = ToolContext(cwd=Path("/tmp"), session=None, settings=None)  # type: ignore[arg-type]
+    result = await proxy.run(ctx, city="Beijing")
+    assert "[truncated:" in result, "default cap should still truncate 100KB"
+    assert "original 100000 bytes" in result
+    assert "kept 8192 bytes" in result
+    print("  proxy tool result settings=None uses default 8192: OK")
+
+
+async def test_proxy_tool_result_truncation_multibyte_utf8_safe():
+    """Truncation cuts on the byte boundary but decodes with errors=ignore,
+    so a multi-byte UTF-8 char is dropped whole rather than emitting a
+    replacement char / broken bytes."""
+    # 1000 中 = 3000 UTF-8 bytes; cap at 7 bytes (2 chars + 1 dangling byte).
+    payload = "中" * 1000
+    session = FakeMcpSession(FakeCallToolResult(
+        content=[FakeTextContent(text=payload)],
+    ))
+    proxy = McpProxyTool("weather", FakeMcpTool(), session)
+    ctx = ToolContext(
+        cwd=Path("/tmp"), session=None,
+        settings=_FakeSettings(tool_timeout_seconds=60, tool_result_max_bytes=7),
+        # type: ignore[arg-type]
+    )
+    result = await proxy.run(ctx, city="Beijing")
+    assert result.startswith("中中"), (
+        f"first 2 chars should survive the 7-byte cut, got: {result[:20]!r}"
+    )
+    assert "[truncated:" in result
+    assert "original 3000 bytes" in result
+    assert "kept 7 bytes" in result
+    # No U+FFFD replacement char should leak through (errors="ignore").
+    assert "\ufffd" not in result
+    print("  proxy tool result multibyte UTF-8 safe truncation: OK")
+
+
+async def test_proxy_tool_small_result_not_truncated():
+    """A result under the cap passes through verbatim — no notice appended."""
+    session = FakeMcpSession(FakeCallToolResult(
+        content=[FakeTextContent(text="short result")],
+    ))
+    proxy = McpProxyTool("weather", FakeMcpTool(), session)
+    ctx = ToolContext(
+        cwd=Path("/tmp"), session=None,
+        settings=_FakeSettings(tool_timeout_seconds=60, tool_result_max_bytes=8192),
+        # type: ignore[arg-type]
+    )
+    result = await proxy.run(ctx, city="Beijing")
+    assert result == "short result"
+    assert "[truncated:" not in result
+    print("  proxy tool small result not truncated: OK")
+
+
+def test_config_tool_result_max_bytes_parsing():
+    """mcp.tool_result_max_bytes is read from config.yaml."""
+    home = Path("/tmp/chat_team_mcp_smoke")
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
+    os.environ.setdefault("OPENAI_API_KEY", "test")
+    (home / "config.yaml").write_text("""\
+mcp:
+  tool_timeout_seconds: 30
+  tool_result_max_bytes: 4096
+  servers:
+    fs:
+      command: /bin/true
+""")
+    settings = load_settings()
+    assert settings.mcp.tool_result_max_bytes == 4096, \
+        f"expected 4096, got {settings.mcp.tool_result_max_bytes}"
+    print("  config tool_result_max_bytes parsing: OK")
+
+
+def test_config_tool_result_max_bytes_default():
+    """Absent tool_result_max_bytes falls back to 8192."""
+    home = Path("/tmp/chat_team_mcp_smoke")
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
+    os.environ.setdefault("OPENAI_API_KEY", "test")
+    (home / "config.yaml").write_text("""\
+mcp:
+  servers:
+    fs:
+      command: /bin/true
+""")
+    settings = load_settings()
+    assert settings.mcp.tool_result_max_bytes == 8192, \
+        f"expected 8192 default, got {settings.mcp.tool_result_max_bytes}"
+    print("  config tool_result_max_bytes default: OK")
+
+
+def test_config_tool_timeout_parsing():
+    """mcp.tool_timeout_seconds is read from config.yaml."""
+    home = Path("/tmp/chat_team_mcp_smoke")
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
+    os.environ.setdefault("OPENAI_API_KEY", "test")
+    (home / "config.yaml").write_text("""\
+mcp:
+  tool_timeout_seconds: 30
+  servers:
+    fs:
+      command: /bin/true
+""")
+    settings = load_settings()
+    assert settings.mcp.tool_timeout_seconds == 30.0, \
+        f"expected 30.0, got {settings.mcp.tool_timeout_seconds}"
+    print("  config tool_timeout_seconds parsing: OK")
+
+
+def test_config_tool_timeout_default():
+    """Absent tool_timeout_seconds falls back to 60.0."""
+    home = Path("/tmp/chat_team_mcp_smoke")
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
+    os.environ.setdefault("OPENAI_API_KEY", "test")
+    (home / "config.yaml").write_text("""\
+mcp:
+  servers:
+    fs:
+      command: /bin/true
+""")
+    settings = load_settings()
+    assert settings.mcp.tool_timeout_seconds == 60.0, \
+        f"expected 60.0 default, got {settings.mcp.tool_timeout_seconds}"
+    print("  config tool_timeout_seconds default: OK")
 
 
 def test_registry_names():
@@ -446,9 +746,22 @@ async def main() -> None:
     test_config_no_mcp_section()
     test_proxy_tool_construction()
     await test_proxy_tool_run()
+    await test_proxy_tool_resolves_workspace_image_aliases()
     await test_proxy_tool_error_wrapping()
     await test_proxy_tool_is_error_flag()
     await test_proxy_tool_image_content()
+    await test_proxy_tool_timeout_triggers_toolerror()
+    await test_proxy_tool_timeout_zero_disables()
+    await test_proxy_tool_timeout_settings_none_uses_default()
+    await test_proxy_tool_result_truncated_when_over_cap()
+    await test_proxy_tool_result_truncation_disabled_when_zero()
+    await test_proxy_tool_result_truncation_settings_none_uses_default()
+    await test_proxy_tool_result_truncation_multibyte_utf8_safe()
+    await test_proxy_tool_small_result_not_truncated()
+    test_config_tool_result_max_bytes_parsing()
+    test_config_tool_result_max_bytes_default()
+    test_config_tool_timeout_parsing()
+    test_config_tool_timeout_default()
     test_registry_names()
     test_effective_tool_names()
     test_effective_tool_names_no_mcp()

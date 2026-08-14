@@ -141,6 +141,17 @@ logging:
 #   3. 重启 bot — 启动日志会显示发现了多少工具
 #
 # mcp:
+#   # 每个 MCP 工具调用的超时上限 (秒)。0 = 不限时 (旧行为,不推荐)。
+#   # 当 MCP 服务器内部卡住 (如上游视觉 API 持续 504) 时,这个上限会把挂起的
+#   # 调用转成 ToolError,让 LLM 改走备用工具,而不是让 WeCom 流卡在"正在处理"。
+#   tool_timeout_seconds: 60
+#   # 每个 MCP 工具返回结果的字节上限。超出会被截断并在末尾追加
+#   # "[truncated: original N bytes, kept N bytes, dropped N bytes]" 提示,
+#   # 让 LLM 知道数据被裁剪了 (可改用 filter_spec + 小 limit 重新查询)。
+#   # 0 = 不截断 (不推荐:MCP 服务器可能一次返回数 MB,如 1000 行智能表格,
+#   # 一旦进入 agent.history 就会撑大之后每一次 LLM 请求,且在只有 1 个
+#   # user 消息的会话里无法被 compactor 压缩)。默认值与 tools.shell_output_max_bytes 对齐。
+#   tool_result_max_bytes: 8192
 #   servers:
 #     filesystem:
 #       command: npx
@@ -152,3 +163,31 @@ logging:
 #         GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_..."
 #     remote_api:
 #       url: http://localhost:8080/sse
+
+# ---- 后台管理界面 (chat-team-admin) -----------------------------------------
+# 独立进程 (chat-team-admin.service),提供 HTTPS 网页后台:
+# 查看服务状态 / 重启 chat_team / 热重载 / 查看磁盘占用 / 看日志。
+# 与 chat_team 主进程完全独立,互不影响。
+#
+# 启用步骤:
+#   1. 这里取消注释并设 enabled: true
+#   2. 跑一次: chat-team-admin init-certs   # 生成自签证书 (~/.chat_team/admin/cert.pem,key.pem)
+#   3. 跑一次: chat-team-admin add-user <用户名>   # 交互式输密码,创建登录账号
+#   4. 拷 systemd unit: cp scripts/chat-team-admin.service /etc/systemd/system/
+#      systemctl daemon-reload && systemctl enable --now chat-team-admin
+#   5. 浏览器访问 https://<server-ip>:8443/   (自签证书浏览器会警告,信任即可)
+#
+# 升级到 Let's Encrypt 证书 (有域名时):
+#   certbot certonly --standalone -d admin.yourdomain.com
+#   把下方 tls_cert / tls_key 指向 /etc/letsencrypt/live/admin.yourdomain.com/{fullchain,privkey}.pem
+#   systemctl restart chat-team-admin
+#
+# admin:
+#   enabled: true                      # 必须 true 才启动 web server
+#   host: 0.0.0.0                      # 0.0.0.0 = 公网可访问; 127.0.0.1 = 仅本机
+#   port: 8443                         # HTTPS 端口
+#   tls_cert: ""                       # 空 → ~/.chat_team/admin/cert.pem
+#   tls_key: ""                        # 空 → ~/.chat_team/admin/key.pem
+#   session_idle_seconds: 28800        # 登录会话空闲超时 (秒); 28800 = 8 小时
+#   login_rate_limit_per_5min: 5       # 单 IP 5 分钟内允许失败次数,第 6 次 429
+#   audit_log_path: ""                 # 空 → ~/.chat_team/logs/admin.log

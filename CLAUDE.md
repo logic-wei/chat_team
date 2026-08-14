@@ -41,12 +41,18 @@ python scripts/smoke_solo.py                      # solo mode: per-bot dispatche
 python scripts/smoke_private_chat_policy.py     # private_chat policy: open/closed/blacklist/whitelist + adapter gate + enter_chat
 python scripts/smoke_key_rotation.py            # llm.api_keys round-robin: (session,role) binding + idle reset + multi-key retry + single-key compat
 python scripts/smoke_slash_commands.py            # /new /stop /status (group+private) + /running (private-only) + history rollback on /stop
+python scripts/smoke_admin.py                    # backend admin panel: pbkdf2/session/CSRF/rate-limit/audit + aiohttp HTTP flow
 
 # Conversational team-setup CLI (not the WeCom bot — see "Boss agent" below).
 chat-team-boss
 
 # Print all tools registered in the main runtime, for hand-authored role YAMLs.
 chat-team-tools          # or: python -m chat_team.list_tools
+
+# Backend admin panel (HTTPS web UI, separate process — see "Admin panel" below).
+chat-team-admin serve            # start the admin web server (default if no subcommand)
+chat-team-admin init-certs       # generate a self-signed TLS cert pair to ~/.chat_team/admin/
+chat-team-admin add-user <name>  # create/update an admin login user (interactive password)
 ```
 
 There is no test framework — smokes are async `main()` scripts that print and assert. Add new smokes alongside the existing ones; they all set `CHAT_TEAM_HOME=/tmp/...` and `shutil.rmtree` it at startup so they don't pollute the real `~/.chat_team`.
@@ -71,7 +77,7 @@ All persistent state lives under `~/.chat_team/` (override with `CHAT_TEAM_HOME`
       runs/<ts>.log        # full shell stdout (tool returns truncated)
       llm/<ts>-<seq>-<role>-<kind>.json  # per-LLM-call debug record (when llm.debug_log_enabled)
   chat_team.pid            # PID of the background daemon (only in default background mode)
-  logs/                    # rotating chat_team.log + chat_team.out (daemon stdout/stderr)
+  logs/                    # all rotating: chat_team.log + chat_team.out + admin.log (see Log rotation)
   state/                   # cross-session bits (currently empty, reserved)
 ```
 
@@ -107,6 +113,66 @@ Key isolation points:
 - **`write_role`** validates input (yaml parse → `Role.from_dict` → name match → atomic write) before touching disk; bad YAML returns `ToolError` and the LLM self-corrects on retry.
 - **Confirmation is by-prompt, not by-CLI**: the boss's system prompt requires it to paste the full proposed YAML/markdown to the user and ask "是否确认写入?" before invoking any write tool. There is no separate y/N gate.
 - **No persistence**: each `chat-team-boss` invocation starts a fresh chat. The durable state lives in the role YAMLs and `team.md` it edits.
+
+## Admin panel (`chat-team-admin`, separate process)
+
+`src/chat_team/admin/` is a **standalone** HTTPS web panel (`chat-team-admin`)
+running in its own systemd unit (`scripts/chat-team-admin.service`). It is
+deliberately decoupled from the bot runtime — no shared imports of
+`Dispatcher`/`Agent`/`Adapter`. Status comes from `systemctl`, disk from
+`os.statvfs` + `du`, log tail from `journalctl`/file. The bot and the panel
+can be restarted independently.
+
+Layout:
+- `admin/auth.py` — `UserStore` (pbkdf2_sha256, 600k iters, OWASP 2023; tolerates
+  `None` user with a timing-equal dummy pbkdf2 to mitigate username enumeration),
+  `SessionStore` (in-memory `{sid: {username, expires_at, csrf_token, ip}}`,
+  sliding-window expiry), `LoginRateLimiter` (per-IP sliding 5min, counts
+  *failed* logins only — the right password never trips), `AuditLogger`
+  (one line per audit event to `~/.chat_team/logs/admin.log`, rotated via
+  `RotatingFileHandler` with `admin.audit_log_max_bytes` × `admin.audit_log_backup_count`,
+  ~25 MB ceiling).
+- `admin/inspect.py` — framework-agnostic sync helpers wrapped in
+  `asyncio.to_thread` for use from aiohttp routes. `get_service_status_sync`
+  parses `systemctl show` (ActiveState/SubState/MainPID/ActiveEnterTimestamp/
+  MemoryCurrent), falls back to `ps` + `/proc/<pid>` RSS when systemctl is
+  unavailable. `_du_subdir_sync` walks `~/.chat_team/{logs,workspaces,state,...}`
+  via `du -sb` (Python fallback), plus per-session top-N. `CachedDiskInspector`
+  caches the result 30s so refresh-spamming doesn't hammer the disk.
+- `admin/cli.py` — `add-user` (interactive `getpass`, ≥8 chars, mismatch
+  rejected, atomic write to users.json), `init-certs` (RSA-2048 self-signed,
+  1 year, via `cryptography`), `serve` (loads settings + validates cert/users
+  exist + runs `aiohttp.web.run_app(..., ssl_context=...)`).
+- `admin/server.py` — `build_app(settings)` wires aiohttp routes +
+  `require_auth` middleware (HTML routes 302 /login, /api/* → 401). CSRF is
+  double-submit (X-CSRF-Token header == csrf cookie AND == server-side session
+  token, constant-time compared). On_startup spawns a session-sweeper task
+  (every 5min); the callback MUST be async because aiohttp's `aiosignal.send`
+  awaits the receiver's return value — a sync callback returning None raises
+  `TypeError: object NoneType can't be used in 'await' expression`.
+
+Auth flow: `POST /login` (form) → `UserStore.verify` (timing-safe) → on
+success `SessionStore.create` returns `(sid, csrf)` → both set as cookies
+(session: `HttpOnly+Secure+SameSite=Strict`; csrf: `Secure+SameSite=Strict`
+but NOT HttpOnly so the dashboard JS can read it for the X-CSRF-Token header).
+Failed logins recorded in `LoginRateLimiter` AND `AuditLogger`; success clears
+the IP's failure window. `POST /api/{restart,reload}` require a valid session
+AND a matching CSRF header; both shell out to `systemctl` (no PolKit needed
+because the unit runs as root).
+
+Config: `Settings.admin: AdminConfig` (enabled/host/port/tls_cert/tls_key/
+session_idle_seconds/login_rate_limit_per_5min/audit_log_path). All fields are
+marked `requires_restart` in `reload_settings` because they're baked into the
+live aiohttp listener at admin-process startup — `chat-team --reload` (the
+bot's SIGHUP) does NOT pick them up; restart `chat-team-admin` instead.
+
+`build_app` is a pure function so `scripts/smoke_admin.py` exercises the full
+HTTP flow via `aiohttp.test_utils.TestClient` over plain HTTP (TLS skipped in
+tests). Critical smoke-test detail: `TestClient` follows redirects by default,
+so the login POST must use `allow_redirects=False` to read `Set-Cookie` off
+the 302 directly — otherwise the cookie lands in the client's jar instead of
+in `r.cookies`, and every subsequent `headers={"Cookie": ...}` test would
+send literal `"None"` and 500 the request serializer.
 
 ## Non-obvious mechanics
 
@@ -157,6 +223,22 @@ Key isolation points:
 **Team profile injection.** `~/.chat_team/team.md` is read once by `load_settings` into `settings.team_profile` (stripped); when non-empty, `Agent._build_system_messages` splices it as a `[团队信息]` block alongside the role prompt and meta lines. Empty/missing file → no block, behaviour unchanged. The compactor's `_summarize` uses its own sterile system prompt (`compactor.py:100-107`) and is intentionally NOT touched. Hot-reloadable: `chat-team --reload` (or `kill -HUP <pid>`) re-reads `team.md` into `settings.team_profile` in place; the next turn's system-prompt rebuild picks it up without a restart. See "Hot reload" below.
 
 **LLM debug log.** Opt-in: set `llm.debug_log_enabled: true` in `~/.chat_team/config.yaml` (default off — one file per call piles up fast and transcripts can carry sensitive user content, so production must stay off). When on, every call into `OpenAIChatCompletionProvider.complete` writes a JSON file to `<workspace>/.chat_team/llm/<ts>-<seq>-<role>-<kind>.json`. The record carries the full request payload (messages + tools + model + temperature + max_tokens), the response (content + tool_calls + finish_reason + usage from `completion.usage.model_dump()`), and `latency_ms`. Three `call_kind` values: `agent` (main turn), `compactor` (post-turn summary), `vision` (eager OCR shim + `describe_image` tool). Failures write the same file with `error=repr(exc)` and `response=null` before re-raising. **Base64 image data URIs are redacted** to `[redacted: <mime> <bytes> bytes]` via `chat_team.llm.debug_logger.redact_messages` — files stay grep-able. Per-session monotonic `seq` (process-local dict keyed by `session_id`) keeps filenames sortable when the millisecond clock collides. The provider's `_maybe_write_log` reuses the exact `messages_payload` it built for OpenAI (no re-serialisation), so what you see in the log is what the API saw. Writes are best-effort: a write failure is logged at WARNING and the call still returns normally.
+
+**Log rotation (all log files are bounded).** Three logs live under ``~/.chat_team/logs/``, all rotated so the directory can't grow without bound:
+
+  - ``chat_team.log`` (app log via Python logging) — ``RotatingFileHandler`` with ``logging.max_bytes`` (default 10 MB) × ``logging.backup_count`` (default 5); ~60 MB ceiling. Hot-reloadable.
+  - ``chat_team.out`` (daemon stdout/stderr captured via ``os.open + dup2`` in ``chat_team.daemon.daemonize_and_run``) — a Python handler can't intercept an OS-level FD, so an in-process asyncio **copytruncate reaper** (``chat_team.out_rotator.OutFileRotator``, started in ``_async_main`` / ``_run_solo``) ``stat()``s the file every ``logging.out_check_interval_seconds`` (default 300 s) and, when the size crosses ``logging.out_max_bytes`` (default 10 MB), shifts ``.N → .N+1`` (oldest deleted), ``shutil.copy2``s the live file into ``.1``, then ``os.truncate(0)``s the live file. The open ``O_APPEND`` FD stays valid — every ``write(2)`` seeks to the current EOF before writing, so after truncation the daemon's next stdout/stderr write resumes at byte 0 of the same inode (no FD re-open, no lost writes). ``requires_restart`` because the reaper task is created at daemon startup with the then-current thresholds.
+  - ``admin.log`` (admin panel audit log) — ``AuditLogger`` wraps a ``RotatingFileHandler`` with ``admin.audit_log_max_bytes`` (default 5 MB) × ``admin.audit_log_backup_count`` (default 5); ~25 MB ceiling. ``requires_restart`` (handler constructed once at admin-process startup).
+
+Defaults bound the three log files to ~145 MB combined (``chat_team.log`` ~60 MB + ``chat_team.out`` ~60 MB + ``admin.log`` ~25 MB). Session workspace files (``inbox/``, ``.chat_team/runs/``, ``.chat_team/llm/``) are bounded separately by the janitor (``cleanup.max_age_days`` = 14, see ``SessionManager._maybe_sweep``). Setting any ``max_bytes``/``backup_count`` to ``0`` disables rotation for that file (not recommended). Smoke: ``scripts/smoke_out_rotator.py`` covers the copytruncate reaper's FD-preservation property; ``scripts/smoke_admin.py`` covers the audit log rotation.
+
+**Log rotation (all log files are bounded).** Three logs live under ``~/.chat_team/logs/``, all rotated so the directory can't grow without bound:
+
+  - ``chat_team.log`` (app log via Python logging) — ``RotatingFileHandler`` with ``logging.max_bytes`` (default 10 MB) × ``logging.backup_count`` (default 5); ~60 MB ceiling. Hot-reloadable.
+  - ``chat_team.out`` (daemon stdout/stderr captured via ``os.open + dup2`` in ``chat_team.daemon.daemonize_and_run``) — a Python handler can't intercept an OS-level FD, so an in-process asyncio **copytruncate reaper** (``chat_team.out_rotator.OutFileRotator``, started in ``_async_main`` / ``_run_solo``) ``stat()``s the file every ``logging.out_check_interval_seconds`` (default 300 s) and, when the size crosses ``logging.out_max_bytes`` (default 10 MB), shifts ``.N → .N+1`` (oldest deleted), ``shutil.copy2``s the live file into ``.1``, then ``os.truncate(0)``s the live file. The open ``O_APPEND`` FD stays valid — every ``write(2)`` seeks to the current EOF before writing, so after truncation the daemon's next stdout/stderr write resumes at byte 0 of the same inode (no FD re-open, no lost writes). ``requires_restart`` because the reaper task is created at daemon startup with the then-current thresholds.
+  - ``admin.log`` (admin panel audit log) — ``AuditLogger`` wraps a ``RotatingFileHandler`` with ``admin.audit_log_max_bytes`` (default 5 MB) × ``admin.audit_log_backup_count`` (default 5); ~25 MB ceiling. ``requires_restart`` (handler constructed once at admin-process startup).
+
+Defaults bound the three log files to ~145 MB combined (``chat_team.log`` ~60 MB + ``chat_team.out`` ~60 MB + ``admin.log`` ~25 MB). Session workspace files (``inbox/``, ``.chat_team/runs/``, ``.chat_team/llm/``) are bounded separately by the janitor (``cleanup.max_age_days`` = 14, see ``SessionManager._maybe_sweep``). Setting any ``max_bytes``/``backup_count`` to ``0`` disables rotation for that file (not recommended). Smoke: ``scripts/smoke_out_rotator.py`` covers the copytruncate reaper's FD-preservation property; ``scripts/smoke_admin.py`` covers the audit log rotation.
 
 ## Slash commands (chat-side, 企业微信端)
 
